@@ -30,6 +30,9 @@ it would have been `nixpkgs/pkgs`.
 | `home_symbol`            | `'~'`                                                                                                                        | The symbol indicating home directory.                                                                      |
 | `use_os_path_sep`        | `true`                                                                                                                       | Use the OS specific path separator instead of always using `/` (e.g. `\` on Windows)                       |
 
+If `repo_root_format` is left at its default, a custom `format` is reused with
+`$path` expanded into `$before_root_path`, `$repo_root`, and `$path`.
+
 <details>
 <summary>This module has a few advanced configuration options that control how the directory is displayed.</summary>
 

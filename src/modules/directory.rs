@@ -150,8 +150,16 @@ pub fn module<'a>(context: &'a Context) -> Option<Module<'a>> {
         path_vec
     };
 
+    // When the repo root is highlighted, keep a custom `format` (padding,
+    // powerline presets, etc.) unless the user set `repo_root_format` themselves.
+    let derived_repo_root_format;
     let display_format = if path_vec[0].is_empty() && path_vec[1].is_empty() {
         config.format
+    } else if repo_root_format_is_default(config.repo_root_format) {
+        derived_repo_root_format = repo_root_format_from_directory_format(config.format);
+        derived_repo_root_format
+            .as_deref()
+            .unwrap_or(config.repo_root_format)
     } else {
         config.repo_root_format
     };
@@ -391,6 +399,75 @@ fn before_root_dir<'a>(path: &'a str, repo: &'a str) -> &'a str {
     }
 }
 
+fn repo_root_format_is_default(format: &str) -> bool {
+    format == DirectoryConfig::default().repo_root_format
+}
+
+/// Expand `$path` in a directory `format` into the repo-root highlight segments.
+///
+/// The default `repo_root_format` is the default `format` with `$path` rewritten
+/// this way. Doing the same rewrite for a custom `format` keeps surrounding text
+/// such as the spaces in `"[ $path ]($style)"` when `repo_root_style` is set.
+///
+/// Returns `None` when `format` has no `$path` variable to expand, or when the
+/// rewritten string is not a valid format (for example a bare `$path` that is
+/// not wrapped in a `[...]` text group).
+fn repo_root_format_from_directory_format(format: &str) -> Option<String> {
+    let expanded = expand_path_variable_for_repo_root(format);
+    if expanded == format {
+        return None;
+    }
+    StringFormatter::new(&expanded).ok()?;
+    Some(expanded)
+}
+
+fn expand_path_variable_for_repo_root(format: &str) -> String {
+    const DOLLAR_PATH: &str =
+        "$before_root_path]($before_repo_root_style)[$repo_root]($repo_root_style)[$path";
+    const BRACED_PATH: &str =
+        "${before_root_path}]($before_repo_root_style)[${repo_root}]($repo_root_style)[${path}";
+
+    let mut expanded = String::with_capacity(format.len() + 64);
+    let mut chars = format.char_indices().peekable();
+
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\' {
+            expanded.push(ch);
+            if let Some((_, escaped)) = chars.next() {
+                expanded.push(escaped);
+            }
+            continue;
+        }
+
+        let rest = &format[i..];
+        if rest.starts_with("${path}") {
+            expanded.push_str(BRACED_PATH);
+            for _ in 0.."${path}".len() - 1 {
+                chars.next();
+            }
+            continue;
+        }
+
+        if let Some(after) = rest.strip_prefix("$path") {
+            let next_is_ident = after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !next_is_ident {
+                expanded.push_str(DOLLAR_PATH);
+                for _ in 0.."$path".len() - 1 {
+                    chars.next();
+                }
+                continue;
+            }
+        }
+
+        expanded.push(ch);
+    }
+
+    expanded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +476,8 @@ mod tests {
     use crate::utils::create_command;
     use crate::utils::home_dir;
     use nu_ansi_term::Color;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     #[cfg(not(target_os = "windows"))]
     use std::os::unix::fs::symlink;
     #[cfg(target_os = "windows")]
@@ -1897,6 +1976,351 @@ mod tests {
             Color::Cyan.bold().paint(convert_path_sep("/src/sub/path"))
         ));
         assert_eq!(expected, actual);
+        tmp_dir.close()
+    }
+
+    fn strip_ansi(input: &str) -> String {
+        let mut output = String::new();
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+                chars.next();
+                for code in chars.by_ref() {
+                    if code.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                output.push(ch);
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn expand_default_format_matches_default_repo_root_format() {
+        let defaults = DirectoryConfig::default();
+        assert_eq!(
+            repo_root_format_from_directory_format(defaults.format).as_deref(),
+            Some(defaults.repo_root_format)
+        );
+    }
+
+    #[test]
+    fn expand_padded_path_format_keeps_surrounding_spaces() {
+        assert_eq!(
+            repo_root_format_from_directory_format("[ $path ]($style)").as_deref(),
+            Some(
+                "[ $before_root_path]($before_repo_root_style)[$repo_root]($repo_root_style)[$path ]($style)"
+            )
+        );
+    }
+
+    #[test]
+    fn expand_path_variable_skips_escapes_and_longer_names() {
+        assert_eq!(
+            expand_path_variable_for_repo_root(r"[\$path $pathological ${path}]($style)"),
+            r"[\$path $pathological ${before_root_path}]($before_repo_root_style)[${repo_root}]($repo_root_style)[${path}]($style)"
+        );
+    }
+
+    #[test]
+    fn bare_path_format_cannot_derive_repo_root_format() {
+        assert_eq!(repo_root_format_from_directory_format("$path"), None);
+    }
+
+    #[test]
+    fn repo_root_style_renders_directory_from_issue_7142() -> io::Result<()> {
+        let tmp_dir = TempDir::new()?;
+        let repo_dir = tmp_dir.path().join("ConfigFiles");
+        let src_dir = repo_dir.join("src");
+        let outside_dir = tmp_dir.path().join("outside");
+        fs::create_dir_all(&src_dir)?;
+        fs::create_dir(&outside_dir)?;
+        init_repo(&repo_dir)?;
+
+        let config = toml::toml! {
+            [directory]
+            repo_root_style = "underline purple"
+        };
+
+        let at_root = ModuleRenderer::new("directory")
+            .config(config.clone())
+            .path(&repo_dir)
+            .collect();
+        assert_eq!(
+            at_root,
+            Some(format!(
+                "{}{}{}{}{} ",
+                Color::Cyan.bold().prefix(),
+                Color::Cyan.bold().suffix(),
+                Color::Purple.underline().paint("ConfigFiles"),
+                Color::Cyan.bold().prefix(),
+                Color::Cyan.bold().suffix()
+            ))
+        );
+
+        let in_subdir = ModuleRenderer::new("directory")
+            .config(config.clone())
+            .path(&src_dir)
+            .collect();
+        assert_eq!(
+            in_subdir,
+            Some(format!(
+                "{}{}{}{} ",
+                Color::Cyan.bold().prefix(),
+                Color::Cyan.bold().suffix(),
+                Color::Purple.underline().paint("ConfigFiles"),
+                Color::Cyan.bold().paint(convert_path_sep("/src"))
+            ))
+        );
+
+        let outside = ModuleRenderer::new("directory")
+            .config(config)
+            .path(&outside_dir)
+            .collect();
+        assert!(
+            outside
+                .as_deref()
+                .is_some_and(|rendered| strip_ansi(rendered).contains("outside")),
+            "directory should still render outside a git repo, got {outside:?}"
+        );
+
+        tmp_dir.close()
+    }
+
+    #[test]
+    fn repo_root_style_renders_when_logical_path_does_not_match_workdir() -> io::Result<()> {
+        // Cygwin can report a logical path such as `/cygdrive/d/...` that does
+        // not share a prefix with the git workdir. The directory must still render.
+        let tmp_dir = TempDir::new()?;
+        let repo_dir = tmp_dir.path().join("ConfigFiles");
+        fs::create_dir(&repo_dir)?;
+        init_repo(&repo_dir)?;
+
+        let actual = ModuleRenderer::new("directory")
+            .config(toml::toml! {
+                [directory]
+                repo_root_style = "underline purple"
+            })
+            .path(&repo_dir)
+            .logical_path("/cygdrive/d/Home/Paul/src/ConfigFiles")
+            .collect();
+        assert_eq!(
+            actual,
+            Some(format!(
+                "{} ",
+                Color::Cyan
+                    .bold()
+                    .paint(convert_path_sep("Paul/src/ConfigFiles"))
+            ))
+        );
+
+        tmp_dir.close()
+    }
+
+    #[test]
+    fn custom_format_is_kept_when_repo_root_style_is_set() -> io::Result<()> {
+        let tmp_dir = TempDir::new()?;
+        let repo_dir = tmp_dir.path().join("server-config");
+        let nested_dir = repo_dir.join("a/b/c/d");
+        fs::create_dir_all(&nested_dir)?;
+        init_repo(&repo_dir)?;
+
+        let debian_config = toml::toml! {
+            [directory]
+            style = "bg:peach fg:crust"
+            repo_root_style = "bold bg:peach fg:white"
+            format = "[ $path ]($style)[$read_only]($read_only_style)"
+            truncation_length = 3
+            truncation_symbol = "…"
+        };
+
+        let at_root = ModuleRenderer::new("directory")
+            .config(debian_config.clone())
+            .path(&repo_dir)
+            .collect()
+            .expect("directory should render at the repo root");
+        assert_eq!(strip_ansi(&at_root), " …server-config ");
+
+        let shallow_subdir = ModuleRenderer::new("directory")
+            .config(debian_config.clone())
+            .path(repo_dir.join("a"))
+            .collect()
+            .expect("directory should render in a repo subdirectory");
+        assert_eq!(
+            strip_ansi(&shallow_subdir),
+            convert_path_sep(" …server-config/a ")
+        );
+
+        // Deep enough that the repo root is truncated away, so `format` is used.
+        let truncated = ModuleRenderer::new("directory")
+            .config(debian_config)
+            .path(&nested_dir)
+            .collect()
+            .expect("directory should render in a truncated subdirectory");
+        assert_eq!(strip_ansi(&truncated), convert_path_sep(" …b/c/d "));
+
+        tmp_dir.close()
+    }
+
+    #[test]
+    fn custom_format_without_repo_root_style_keeps_padding() -> io::Result<()> {
+        let tmp_dir = TempDir::new()?;
+        let repo_dir = tmp_dir.path().join("server-config");
+        fs::create_dir(&repo_dir)?;
+        init_repo(&repo_dir)?;
+
+        let actual = ModuleRenderer::new("directory")
+            .config(toml::toml! {
+                [directory]
+                style = "bg:peach fg:crust"
+                format = "[ $path ]($style)[$read_only]($read_only_style)"
+                truncation_length = 3
+                truncation_symbol = "…"
+            })
+            .path(&repo_dir)
+            .collect()
+            .expect("directory should render");
+        assert_eq!(strip_ansi(&actual), " …server-config ");
+
+        tmp_dir.close()
+    }
+
+    #[test]
+    fn explicit_repo_root_format_overrides_derived_format() -> io::Result<()> {
+        let tmp_dir = TempDir::new()?;
+        let repo_dir = tmp_dir.path().join("server-config");
+        fs::create_dir(&repo_dir)?;
+        init_repo(&repo_dir)?;
+
+        let actual = ModuleRenderer::new("directory")
+            .config(toml::toml! {
+                [directory]
+                style = "cyan bold"
+                repo_root_style = "bold red"
+                format = "[ $path ]($style)"
+                repo_root_format = "[$repo_root]($repo_root_style)[$path]($style)"
+            })
+            .path(&repo_dir)
+            .collect()
+            .expect("directory should render");
+        // Explicit repo_root_format wins over the padded custom format.
+        assert_eq!(strip_ansi(&actual), "server-config");
+
+        tmp_dir.close()
+    }
+
+    #[test]
+    fn before_repo_root_style_with_truncate_to_repo_false() -> io::Result<()> {
+        let (tmp_dir, _) = make_known_tempdir(Path::new("/tmp"))?;
+        let repo_dir = tmp_dir.path().join("above").join("repo");
+        let dir = repo_dir.join("src");
+        fs::create_dir_all(&dir)?;
+        init_repo(&repo_dir)?;
+
+        let actual = ModuleRenderer::new("directory")
+            .config(toml::toml! {
+                [directory]
+                truncation_length = 0
+                truncate_to_repo = false
+                before_repo_root_style = "blue"
+            })
+            .path(&dir)
+            .collect();
+        let rendered = actual.expect("directory should render");
+        assert_eq!(
+            strip_ansi(&rendered),
+            format!("{} ", convert_path_sep(&dir.to_slash_lossy()))
+        );
+        assert!(
+            rendered.contains(&Color::Blue.prefix().to_string()),
+            "before_repo_root_style should color the path above the repo, got {rendered:?}"
+        );
+
+        tmp_dir.close()
+    }
+
+    #[test]
+    fn repo_root_style_with_truncate_to_repo_true_and_false() -> io::Result<()> {
+        let (tmp_dir, _) = make_known_tempdir(Path::new("/tmp"))?;
+        let repo_dir = tmp_dir.path().join("above").join("repo");
+        let dir = repo_dir.join("src");
+        fs::create_dir_all(&dir)?;
+        init_repo(&repo_dir)?;
+
+        let truncated = ModuleRenderer::new("directory")
+            .config(toml::toml! {
+                [directory]
+                truncation_length = 5
+                truncate_to_repo = true
+                repo_root_style = "bold red"
+            })
+            .path(&dir)
+            .collect();
+        assert_eq!(
+            truncated,
+            Some(format!(
+                "{}{}repo{} ",
+                Color::Cyan.bold().prefix(),
+                Color::Red.prefix(),
+                Color::Cyan.paint(convert_path_sep("/src"))
+            ))
+        );
+
+        let full = ModuleRenderer::new("directory")
+            .config(toml::toml! {
+                [directory]
+                truncation_length = 0
+                truncate_to_repo = false
+                repo_root_style = "bold red"
+            })
+            .path(&dir)
+            .collect();
+        let rendered = full.expect("directory should render");
+        assert_eq!(
+            strip_ansi(&rendered),
+            format!("{} ", convert_path_sep(&dir.to_slash_lossy()))
+        );
+        assert!(
+            rendered.contains(&Color::Red.prefix().to_string())
+                || rendered.contains(&Color::Red.bold().prefix().to_string()),
+            "repo_root_style should highlight the repo root, got {rendered:?}"
+        );
+
+        tmp_dir.close()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn repo_root_style_in_read_only_directory() -> io::Result<()> {
+        let tmp_dir = TempDir::new()?;
+        let repo_dir = tmp_dir.path().join("readonly-repo");
+        fs::create_dir(&repo_dir)?;
+        init_repo(&repo_dir)?;
+        fs::set_permissions(&repo_dir, fs::Permissions::from_mode(0o555))?;
+
+        let actual = ModuleRenderer::new("directory")
+            .config(toml::toml! {
+                [directory]
+                repo_root_style = "underline purple"
+            })
+            .path(&repo_dir)
+            .collect()
+            .expect("directory should render in a read-only repo");
+
+        assert!(
+            strip_ansi(&actual).contains("readonly-repo"),
+            "read-only repo path missing from {actual:?}"
+        );
+        if is_readonly_dir(&repo_dir) {
+            assert!(
+                strip_ansi(&actual).contains('🔒'),
+                "read-only symbol missing from {actual:?}"
+            );
+        }
+
+        fs::set_permissions(&repo_dir, fs::Permissions::from_mode(0o755))?;
         tmp_dir.close()
     }
 

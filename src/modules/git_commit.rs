@@ -7,7 +7,8 @@ use crate::formatter::StringFormatter;
 
 /// Creates a module with the Git commit in the current directory
 ///
-/// Will display the commit hash if the current directory is a git repo
+/// Will display the commit hash if the current directory is a git repo.
+/// Tag display is controlled independently by `tag_disabled`.
 pub fn module<'a>(context: &'a Context) -> Option<Module<'a>> {
     let mut module = context.new_module("git_commit");
     let config: GitCommitConfig = GitCommitConfig::try_load(module.config);
@@ -16,10 +17,33 @@ pub fn module<'a>(context: &'a Context) -> Option<Module<'a>> {
     let git_repo = repo.open();
     let git_head = git_repo.head().ok()?;
 
-    let is_detached = git_head.is_detached();
-    if (config.only_detached && !is_detached) || git_head.is_unborn() {
+    if git_head.is_unborn() {
         return None;
     }
+
+    // `only_detached` applies to the commit hash. Tags follow `tag_disabled`
+    // so a tagged commit can still show its tag while attached to a branch.
+    let show_hash = !config.only_detached || git_head.is_detached();
+    let tag = if config.tag_disabled {
+        None
+    } else {
+        git_tag(repo, &config)
+    };
+
+    if !show_hash && tag.is_none() {
+        return None;
+    }
+
+    let hash = if show_hash {
+        git_hash(repo, &config)
+    } else {
+        None
+    };
+    let tag_symbol = if show_hash {
+        config.tag_symbol
+    } else {
+        config.tag_symbol.trim_start()
+    };
 
     let parsed = StringFormatter::new(config.format).and_then(|formatter| {
         formatter
@@ -28,12 +52,8 @@ pub fn module<'a>(context: &'a Context) -> Option<Module<'a>> {
                 _ => None,
             })
             .map(|variable| match variable {
-                "hash" => Some(Ok(git_hash(context.get_git_repo().ok()?, &config)?)),
-                "tag" if !config.tag_disabled => Some(Ok(format!(
-                    "{}{}",
-                    config.tag_symbol,
-                    git_tag(context.get_git_repo().ok()?, &config)?
-                ))),
+                "hash" => hash.as_ref().map(|hash| Ok(hash.clone())),
+                "tag" => tag.as_ref().map(|tag| Ok(format!("{tag_symbol}{tag}"))),
                 _ => None,
             })
             .parse(None, Some(context))
@@ -513,6 +533,345 @@ mod tests {
             ));
 
             assert_eq!(expected, actual);
+            repo_dir.close()?;
+        }
+        Ok(())
+    }
+
+    fn git_output(repo_dir: &std::path::Path, args: &[&str]) -> io::Result<String> {
+        let output = create_command("git")?
+            .args(args)
+            .current_dir(repo_dir)
+            .output()?
+            .stdout;
+        Ok(str::from_utf8(&output).unwrap().trim().to_string())
+    }
+
+    fn short_head_hash(repo_dir: &std::path::Path) -> io::Result<String> {
+        let mut hash = git_output(repo_dir, &["rev-parse", "HEAD"])?;
+        hash.truncate(7);
+        Ok(hash)
+    }
+
+    fn render_git_commit(repo_dir: &std::path::Path, config: toml::Table) -> Option<String> {
+        ModuleRenderer::new("git_commit")
+            .config(config)
+            .path(repo_dir)
+            .collect()
+    }
+
+    fn expected_commit(content: &str) -> Option<String> {
+        Some(format!("{} ", Color::Green.bold().paint(content)))
+    }
+
+    #[test]
+    fn test_branch_lightweight_tag_with_only_detached_disabled() -> io::Result<()> {
+        for &provider in COMMON_GIT_PROVIDERS {
+            let repo_dir = fixture_repo(provider)?;
+
+            create_command("git")?
+                .args(["tag", "light-v1"])
+                .current_dir(repo_dir.path())
+                .output()?;
+
+            let hash = short_head_hash(repo_dir.path())?;
+            let tag = git_output(repo_dir.path(), &["describe", "--tags", "--exact-match"])?;
+
+            let actual = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = false
+                        tag_disabled = false
+                        tag_symbol = " "
+                },
+            );
+
+            assert_eq!(expected_commit(&format!("({hash} {tag})")), actual);
+            repo_dir.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_branch_annotated_tag_with_only_detached_disabled() -> io::Result<()> {
+        for &provider in COMMON_GIT_PROVIDERS {
+            let repo_dir = fixture_repo(provider)?;
+
+            create_command("git")?
+                .args(["tag", "annotated-v1", "-m", "Testing annotated tags"])
+                .current_dir(repo_dir.path())
+                .output()?;
+
+            let hash = short_head_hash(repo_dir.path())?;
+            let tag = git_output(repo_dir.path(), &["describe", "--tags", "--exact-match"])?;
+
+            let actual = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = false
+                        tag_disabled = false
+                        tag_symbol = " "
+                },
+            );
+
+            assert_eq!(expected_commit(&format!("({hash} {tag})")), actual);
+            repo_dir.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_branch_shows_tag_when_only_detached_enabled() -> io::Result<()> {
+        for &provider in COMMON_GIT_PROVIDERS {
+            let repo_dir = fixture_repo(provider)?;
+
+            create_command("git")?
+                .args(["tag", "light-v1"])
+                .current_dir(repo_dir.path())
+                .output()?;
+            create_command("git")?
+                .args(["tag", "annotated-v1", "-m", "Testing annotated tags"])
+                .current_dir(repo_dir.path())
+                .output()?;
+
+            let tag = git_output(repo_dir.path(), &["describe", "--tags", "--exact-match"])?;
+
+            let actual = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = true
+                        tag_disabled = false
+                        tag_symbol = " "
+                },
+            );
+
+            // Hash stays hidden on a branch; the tag is still shown.
+            assert_eq!(expected_commit(&format!("({tag})")), actual);
+            repo_dir.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_branch_hides_module_when_only_detached_and_untagged() -> io::Result<()> {
+        for &provider in COMMON_GIT_PROVIDERS {
+            let repo_dir = fixture_repo(provider)?;
+
+            let actual = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = true
+                        tag_disabled = false
+                },
+            );
+
+            assert_eq!(None, actual);
+            repo_dir.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_detached_head_shows_hash_and_tag() -> io::Result<()> {
+        for &provider in COMMON_GIT_PROVIDERS {
+            let repo_dir = fixture_repo(provider)?;
+
+            create_command("git")?
+                .args(["tag", "annotated-v1", "-m", "Testing annotated tags"])
+                .current_dir(repo_dir.path())
+                .output()?;
+            create_command("git")?
+                .args(["checkout", "--detach", "HEAD"])
+                .current_dir(repo_dir.path())
+                .output()?;
+
+            let hash = short_head_hash(repo_dir.path())?;
+            let tag = git_output(repo_dir.path(), &["describe", "--tags", "--exact-match"])?;
+
+            let actual = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = true
+                        tag_disabled = false
+                        tag_symbol = " "
+                },
+            );
+
+            assert_eq!(expected_commit(&format!("({hash} {tag})")), actual);
+            repo_dir.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_untagged_commit_omits_tag() -> io::Result<()> {
+        for &provider in COMMON_GIT_PROVIDERS {
+            let repo_dir = fixture_repo(provider)?;
+
+            let hash = short_head_hash(repo_dir.path())?;
+            let actual = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = false
+                        tag_disabled = false
+                        tag_symbol = " "
+                },
+            );
+
+            assert_eq!(expected_commit(&format!("({hash})")), actual);
+            repo_dir.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_tag_disabled_hides_tag_on_branch_and_detached_head() -> io::Result<()> {
+        for &provider in COMMON_GIT_PROVIDERS {
+            let repo_dir = fixture_repo(provider)?;
+
+            create_command("git")?
+                .args(["tag", "annotated-v1", "-m", "Testing annotated tags"])
+                .current_dir(repo_dir.path())
+                .output()?;
+
+            let hash = short_head_hash(repo_dir.path())?;
+            let on_branch = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = false
+                        tag_disabled = true
+                },
+            );
+            assert_eq!(expected_commit(&format!("({hash})")), on_branch);
+
+            create_command("git")?
+                .args(["checkout", "--detach", "HEAD"])
+                .current_dir(repo_dir.path())
+                .output()?;
+
+            let detached = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = true
+                        tag_disabled = true
+                },
+            );
+            assert_eq!(expected_commit(&format!("({hash})")), detached);
+            repo_dir.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_tag_max_candidates_controls_non_exact_matches() -> io::Result<()> {
+        for &provider in COMMON_GIT_PROVIDERS {
+            let repo_dir = fixture_repo(provider)?;
+
+            create_command("git")?
+                .args(["tag", "v1", "-m", "Testing tags"])
+                .current_dir(repo_dir.path())
+                .output()?;
+            create_command("git")?
+                .args(["commit", "--allow-empty", "-m", "after tag"])
+                .current_dir(repo_dir.path())
+                .output()?;
+
+            let hash = short_head_hash(repo_dir.path())?;
+            // `git_commit` renders the nearest tag name, not the full describe suffix.
+            let nearest_tag = "v1";
+
+            let exact_only = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = false
+                        tag_disabled = false
+                        tag_symbol = " "
+                        tag_max_candidates = 0
+                },
+            );
+            assert_eq!(expected_commit(&format!("({hash})")), exact_only);
+
+            let with_candidates = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = false
+                        tag_disabled = false
+                        tag_symbol = " "
+                        tag_max_candidates = 10
+                },
+            );
+            assert_eq!(
+                expected_commit(&format!("({hash} {nearest_tag})")),
+                with_candidates
+            );
+
+            let tag_only_on_branch = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = true
+                        tag_disabled = false
+                        tag_symbol = " "
+                        tag_max_candidates = 10
+                },
+            );
+            assert_eq!(
+                expected_commit(&format!("({nearest_tag})")),
+                tag_only_on_branch
+            );
+
+            repo_dir.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_custom_format_and_tag_symbol() -> io::Result<()> {
+        for &provider in COMMON_GIT_PROVIDERS {
+            let repo_dir = fixture_repo(provider)?;
+
+            create_command("git")?
+                .args(["tag", "v1", "-m", "Testing tags"])
+                .current_dir(repo_dir.path())
+                .output()?;
+
+            let hash = short_head_hash(repo_dir.path())?;
+            let tag = git_output(repo_dir.path(), &["describe", "--tags", "--exact-match"])?;
+
+            let on_branch = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = false
+                        tag_disabled = false
+                        tag_symbol = "TAG:"
+                        format = "[$hash$tag]($style) "
+                },
+            );
+            assert_eq!(expected_commit(&format!("{hash}TAG:{tag}")), on_branch);
+
+            let tag_only = render_git_commit(
+                repo_dir.path(),
+                toml::toml! {
+                    [git_commit]
+                        only_detached = true
+                        tag_disabled = false
+                        tag_symbol = "TAG:"
+                        format = "[$hash$tag]($style) "
+                },
+            );
+            assert_eq!(expected_commit(&format!("TAG:{tag}")), tag_only);
+
             repo_dir.close()?;
         }
         Ok(())

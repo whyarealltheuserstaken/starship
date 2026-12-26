@@ -152,16 +152,20 @@ pub fn module<'a>(context: &'a Context) -> Option<Module<'a>> {
 
     // When the repo root is highlighted, keep a custom `format` (padding,
     // powerline presets, etc.) unless the user set `repo_root_format` themselves.
+    // If `format` already names the repo-root path variables, reuse it as-is so
+    // expanding `$path` cannot duplicate the path.
     let derived_repo_root_format;
     let display_format = if path_vec[0].is_empty() && path_vec[1].is_empty() {
         config.format
-    } else if repo_root_format_is_default(config.repo_root_format) {
+    } else if !repo_root_format_is_default(config.repo_root_format) {
+        config.repo_root_format
+    } else if format_has_repo_root_path_vars(config.format) {
+        config.format
+    } else {
         derived_repo_root_format = repo_root_format_from_directory_format(config.format);
         derived_repo_root_format
             .as_deref()
             .unwrap_or(config.repo_root_format)
-    } else {
-        config.repo_root_format
     };
     let repo_root_style = config.repo_root_style.unwrap_or(config.style);
     let before_repo_root_style = config.before_repo_root_style.unwrap_or(config.style);
@@ -413,12 +417,54 @@ fn repo_root_format_is_default(format: &str) -> bool {
 /// rewritten string is not a valid format (for example a bare `$path` that is
 /// not wrapped in a `[...]` text group).
 fn repo_root_format_from_directory_format(format: &str) -> Option<String> {
+    if format_has_repo_root_path_vars(format) {
+        return None;
+    }
     let expanded = expand_path_variable_for_repo_root(format);
     if expanded == format {
         return None;
     }
     StringFormatter::new(&expanded).ok()?;
     Some(expanded)
+}
+
+/// True when `format` already refers to `$repo_root` or `$before_root_path`.
+///
+/// Escaped forms such as `\$repo_root` are ignored. Longer names such as
+/// `$repo_root_style` are not treated as `$repo_root`.
+fn format_has_repo_root_path_vars(format: &str) -> bool {
+    format_has_variable(format, "repo_root") || format_has_variable(format, "before_root_path")
+}
+
+fn format_has_variable(format: &str, name: &str) -> bool {
+    let mut chars = format.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+            continue;
+        }
+        if ch != '$' {
+            continue;
+        }
+
+        let rest = &format[i..];
+        let braced = format!("${{{name}}}");
+        if rest.starts_with(&braced) {
+            return true;
+        }
+
+        let bare = format!("${name}");
+        if let Some(after) = rest.strip_prefix(&bare) {
+            let next_is_ident = after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !next_is_ident {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn expand_path_variable_for_repo_root(format: &str) -> String {
@@ -2027,6 +2073,78 @@ mod tests {
     #[test]
     fn bare_path_format_cannot_derive_repo_root_format() {
         assert_eq!(repo_root_format_from_directory_format("$path"), None);
+    }
+
+    #[test]
+    fn format_with_repo_root_vars_is_not_expanded() {
+        let defaults = DirectoryConfig::default();
+        assert!(format_has_repo_root_path_vars(defaults.repo_root_format));
+        assert_eq!(
+            repo_root_format_from_directory_format(defaults.repo_root_format),
+            None
+        );
+        assert!(format_has_repo_root_path_vars(
+            "[$repo_root]($repo_root_style)[$path]($style)"
+        ));
+        assert!(format_has_repo_root_path_vars(
+            "[${repo_root}]($repo_root_style)[${path}]($style)"
+        ));
+        assert!(format_has_repo_root_path_vars(
+            "[$before_root_path]($before_repo_root_style)[$path]($style)"
+        ));
+        assert!(format_has_repo_root_path_vars(
+            "[${before_root_path}]($before_repo_root_style)[${path}]($style)"
+        ));
+        assert!(!format_has_repo_root_path_vars(
+            r"[\$repo_root $path]($style)"
+        ));
+        assert!(!format_has_repo_root_path_vars("[$path]($repo_root_style)"));
+    }
+
+    #[test]
+    fn format_already_using_repo_root_vars_does_not_duplicate_path() -> io::Result<()> {
+        let (tmp_dir, _) = make_known_tempdir(Path::new("/tmp"))?;
+        let repo_dir = tmp_dir.path().join("above").join("repo");
+        let dir = repo_dir.join("src");
+        fs::create_dir_all(&dir)?;
+        init_repo(&repo_dir)?;
+
+        let expected = convert_path_sep("repo/src ");
+        let formats = [
+            "[$before_root_path]($before_repo_root_style)[$repo_root]($repo_root_style)[$path]($style) ",
+            "[${before_root_path}]($before_repo_root_style)[${repo_root}]($repo_root_style)[${path}]($style) ",
+            "[$repo_root$path]($style) ",
+            "[${repo_root}${path}]($style) ",
+            "[$before_root_path$repo_root$path]($style) ",
+            "[${before_root_path}${repo_root}${path}]($style) ",
+        ];
+
+        for format in formats {
+            let mut config = toml::toml! {
+                [directory]
+                truncation_length = 0
+                truncate_to_repo = true
+                repo_root_style = "bold red"
+            };
+            config
+                .get_mut("directory")
+                .and_then(toml::Value::as_table_mut)
+                .expect("directory table")
+                .insert("format".into(), format.into());
+
+            let actual = ModuleRenderer::new("directory")
+                .config(config)
+                .path(&dir)
+                .collect()
+                .unwrap_or_else(|| panic!("directory should render for format {format}"));
+            assert_eq!(
+                strip_ansi(&actual),
+                expected,
+                "format {format} duplicated or dropped the path: {actual:?}"
+            );
+        }
+
+        tmp_dir.close()
     }
 
     #[test]

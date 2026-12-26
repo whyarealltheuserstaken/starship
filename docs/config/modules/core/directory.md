@@ -26,12 +26,20 @@ it would have been `nixpkgs/pkgs`.
 | `truncation_symbol`      | `''`                                                                                                                         | The symbol to prefix to truncated paths. eg: '…/'                                                          |
 | `before_repo_root_style` |                                                                                                                              | The style for the path segment above the root of the git repo. The default value is equivalent to `style`. |
 | `repo_root_style`        |                                                                                                                              | The style for the root of the git repo. The default value is equivalent to `style`.                        |
-| `repo_root_format`       | `'[$before_root_path]($before_repo_root_style)[$repo_root]($repo_root_style)[$path]($style)[$read_only]($read_only_style) '` | The format of a git repo when `before_repo_root_style` or `repo_root_style` is defined.                    |
+| `repo_root_format`       | `'[$before_root_path]($before_repo_root_style)[$repo_root]($repo_root_style)[$path]($style)[$read_only]($read_only_style) '` | The format used when repo-root highlighting is active and this option is set explicitly. See below.        |
 | `home_symbol`            | `'~'`                                                                                                                        | The symbol indicating home directory.                                                                      |
 | `use_os_path_sep`        | `true`                                                                                                                       | Use the OS specific path separator instead of always using `/` (e.g. `\` on Windows)                       |
 
-If `repo_root_format` is left at its default, a custom `format` is reused with
-`$path` expanded into `$before_root_path`, `$repo_root`, and `$path`.
+When `before_repo_root_style` or `repo_root_style` is defined, the directory
+module chooses a format as follows:
+
+- If `repo_root_format` is set explicitly, that format is used.
+- Otherwise, if `format` already contains `$repo_root`, `${repo_root}`,
+  `$before_root_path`, or `${before_root_path}`, `format` is reused as-is.
+- Otherwise, if `format` contains an expandable `$path` or `${path}`, `format`
+  is reused with that variable expanded into `$before_root_path`, `$repo_root`,
+  and `$path`.
+- Otherwise, the default `repo_root_format` is used.
 
 <details>
 <summary>This module has a few advanced configuration options that control how the directory is displayed.</summary>

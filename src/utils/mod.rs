@@ -14,7 +14,7 @@ use std::fmt::Debug;
 use std::fs;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::context::Context;
@@ -55,8 +55,7 @@ pub fn context_path<S: AsRef<OsStr> + ?Sized>(context: &Context, s: &S) -> PathB
 /// The largest file `read_file` is willing to read.
 const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
 
-/// Return the string contents of a file
-pub fn read_file<P: AsRef<Path> + Debug>(file_name: P) -> Result<String> {
+fn open_bounded_file<P: AsRef<Path> + Debug>(file_name: &P) -> Result<fs::File> {
     log::trace!("Trying to read from {file_name:?}");
 
     // `O_NONBLOCK` so that the open itself cannot hang
@@ -87,6 +86,12 @@ pub fn read_file<P: AsRef<Path> + Debug>(file_name: P) -> Result<String> {
             format!("{file_name:?} is too large"),
         ));
     }
+    Ok(file)
+}
+
+/// Return the string contents of a file
+pub fn read_file<P: AsRef<Path> + Debug>(file_name: P) -> Result<String> {
+    let file = open_bounded_file(&file_name)?;
 
     // Bound the read as well, so a file that grows once it is open, or one whose
     // reported size is wrong, still cannot be read without limit.
@@ -220,6 +225,20 @@ pub fn get_command_string_output(command: CommandOutput) -> String {
     } else {
         command.stdout
     }
+}
+
+/// On Apple platforms a second child can inherit a pipe between its creation
+/// and setting close-on-exec. Serialize just the spawn so a shell reading a
+/// script from stdin can see EOF while other commands are still running.
+pub fn spawn(command: &mut Command) -> Result<Child> {
+    #[cfg(target_vendor = "apple")]
+    static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(target_vendor = "apple")]
+    let _spawning = SPAWNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[allow(clippy::disallowed_methods)]
+    command.spawn()
 }
 
 /// Attempt to resolve `binary_name` from and creates a new `Command` pointing at it
@@ -456,7 +475,11 @@ Elixir 1.10 (compiled with Erlang/OTP 22)\n",
             stdout: String::from("Fennel 1.2.1 on PUC Lua 5.4\n"),
             stderr: String::default(),
         }),
-        "fossil branch current" => Some(CommandOutput {
+        "fossil version --no-th-hook" => Some(CommandOutput {
+            stdout: String::from("This is fossil version 2.28\n"),
+            stderr: String::default(),
+        }),
+        "fossil branch current" | "fossil branch current --no-th-hook" => Some(CommandOutput {
             stdout: String::from("topic-branch"),
             stderr: String::default(),
         }),
@@ -466,14 +489,16 @@ Elixir 1.10 (compiled with Erlang/OTP 22)\n",
                 stderr: String::default(),
             })
         }
-        "fossil diff -i --numstat" => Some(CommandOutput {
-            stdout: String::from(
-                "\
+        "fossil diff -i --numstat" | "fossil diff -i --numstat --no-th-hook" => {
+            Some(CommandOutput {
+                stdout: String::from(
+                    "\
          3          2 README.md
          3          2 TOTAL over 1 changed files",
-            ),
-            stderr: String::default(),
-        }),
+                ),
+                stderr: String::default(),
+            })
+        }
         "gleam --version" => Some(CommandOutput {
             stdout: String::from("gleam 1.0.0\n"),
             stderr: String::default(),
@@ -581,10 +606,6 @@ WebAssembly: unavailable
             stderr: String::default(),
         }),
 
-        "esy ocaml -vnum" => Some(CommandOutput {
-            stdout: String::from("4.08.1\n"),
-            stderr: String::default(),
-        }),
         "perl -e printf q#%vd#,$^V;" => Some(CommandOutput {
             stdout: String::from("5.26.1"),
             stderr: String::default(),
@@ -698,9 +719,15 @@ Target: x86_64-apple-darwin19.4.0\n",
             stdout: String::from("V 0.2 30c0659"),
             stderr: String::default(),
         }),
-        "xmake --version" => Some(CommandOutput {
-            stdout: String::from(
-                r"xmake v2.9.5+HEAD.0db4fe6, A cross-platform build utility based on Lua
+        _ if cmd.as_ref() == "xmake"
+            && matches!(args, [flag, file, version]
+                if flag.as_ref() == "-F"
+                    && version.as_ref() == "--version"
+                    && std::path::Path::new(file.as_ref()).is_file()) =>
+        {
+            Some(CommandOutput {
+                stdout: String::from(
+                    r"xmake v2.9.5+HEAD.0db4fe6, A cross-platform build utility based on Lua
 Copyright (C) 2015-present Ruki Wang, tboox.org, xmake.io
                          _
     __  ___ __  __  __ _| | ______
@@ -710,9 +737,10 @@ Copyright (C) 2015-present Ruki Wang, tboox.org, xmake.io
                          by ruki, xmake.io
     👉  Manual: https://xmake.io/#/getting_started
     🙏  Donate: https://xmake.io/#/sponsor",
-            ),
-            stderr: String::default(),
-        }),
+                ),
+                stderr: String::default(),
+            })
+        }
         "zig version" => Some(CommandOutput {
             stdout: String::from("0.6.0\n"),
             stderr: String::default(),
@@ -815,7 +843,7 @@ pub fn run_command(
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    let mut process = cmd.spawn().map_err(io_error)?;
+    let mut process = spawn(cmd).map_err(io_error)?;
     let output = std::thread::scope(|scope| {
         if let (Some(input), Some(mut pipe)) = (stdin, process.stdin.take()) {
             let program = &program;
@@ -1120,6 +1148,41 @@ mod tests {
         let expected = None;
 
         assert_eq!(result, expected);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn concurrent_shells_receive_eof_independently() {
+        // Keep every other shell alive while the first one reads to EOF.
+        let start = std::sync::Barrier::new(12);
+        let mut shells = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        spawn(create_command("sh").unwrap().stdin(Stdio::piped())).unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let results: Vec<_> = shells
+            .iter_mut()
+            .map(|shell| {
+                shell.stdin.take().unwrap().write_all(b"exit 17").unwrap();
+                shell
+                    .controlled()
+                    .time_limit(Duration::from_secs(5))
+                    .terminate_for_timeout()
+                    .wait()
+                    .unwrap()
+                    .and_then(|s| s.code())
+            })
+            .collect();
+        assert_eq!(results, [Some(17); 12]);
     }
 
     #[test]

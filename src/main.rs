@@ -10,7 +10,7 @@ use clap_complete::generate;
 use rand::RngExt;
 use starship::context::{Context, Properties, Target};
 use starship::module::ALL_MODULES;
-use starship::{bug_report, configure, init, logger, num_rayon_threads, print, shadow};
+use starship::{bug_report, configure, init, logger, print, shadow};
 
 #[derive(Parser, Debug)]
 #[clap(
@@ -59,8 +59,9 @@ fn generate_completions(shell: CompletionShell) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Statuslines {
-    #[clap(alias = "claude")]
     ClaudeCode,
+    Copilot,
+    Antigravity,
 }
 
 #[derive(Subcommand, Debug)]
@@ -170,10 +171,9 @@ fn main() {
     #[cfg(windows)]
     let _ = nu_ansi_term::enable_ansi_support();
     logger::init();
-    init_global_threadpool();
 
-    // Delete old log files
-    rayon::spawn(logger::cleanup_log_dirs);
+    // Log cleanup is best effort, even if the process cannot start a thread.
+    let _ = std::thread::Builder::new().spawn(logger::cleanup_log_dirs);
 
     let args = match Cli::try_parse() {
         Ok(args) => args,
@@ -301,23 +301,18 @@ fn main() {
             provider,
             profile,
             properties,
-        } => {
-            let profile = profile.unwrap_or_else(|| match provider {
-                Statuslines::ClaudeCode => "claude-code".to_string(),
-            });
-
-            let target = Target::Profile(profile);
-            print::prompt_with_claude_code(properties, target);
-        }
+        } => match provider {
+            Statuslines::ClaudeCode => {
+                print::prompt_with_ai_statusline(properties, "claude-code", profile);
+            }
+            Statuslines::Copilot => {
+                print::prompt_with_ai_statusline(properties, "copilot", profile);
+            }
+            Statuslines::Antigravity => {
+                print::prompt_with_ai_statusline(properties, "antigravity", profile);
+            }
+        },
         #[cfg(feature = "config-schema")]
         Commands::ConfigSchema => print::print_schema(),
     }
-}
-
-/// Initialize global `rayon` thread pool
-fn init_global_threadpool() {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(num_rayon_threads())
-        .build_global()
-        .expect("Failed to initialize worker thread pool");
 }
